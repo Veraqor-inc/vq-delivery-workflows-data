@@ -1,0 +1,414 @@
+# The DATA family's reusable DEPLOY workflow for T5 "Data platform (Fabric)" (M13 3.6; M12 5A.4, S12-25; scope of
+# 3 Dec 2026: Fabric only: OneLake lakehouse and warehouse, pipelines, bronze/silver/gold, data tests; no Power BI).
+# LOCAL TEMPLATE: it is published as .github/workflows/deploy.yml in the data family's platform repository
+# (RELEASE_PLATFORM_REPOSITORY_DATA) only after review; nothing is pushed from here. Every call it makes, and every
+# call of the helper script it runs, is in templates/catalogue/t5.calls.json; test/t5-template.test.ts checks both
+# ways and refuses forbidden calls. It follows T8's patterns (templates/solution/t8/release/deploy.yml): no GitHub
+# variable, the inline OIDC sign-in (Omar Step A), and the same gate, verifier, release fetch and attestation checks.
+#
+# One job per environment. The order is the control, top to bottom:
+#   1. check the inputs and the platform's fixed endpoints (dev and qa only on a push to main; uat and prod only on
+#      the engine's repository_dispatch; rollback only in uat or prod; main only);
+#   2. check from the job's own OIDC token that this is the platform's deploy.yml at the pinned commit;
+#   3. ask the engine for this environment's DEPLOY VALUES (client ID, tenant, subscription, workspace, capacity),
+#      checked one by one, with their sha256 in the run summary (as T8; no GitHub variable);
+#   4. uat and prod: the ENGINE RELEASE GATE, before anything touches Azure; prod then asks the independent verifier
+#      (S12-13; with real data it is mandatory, and so is the customer-side Fabric audit alert, a readiness item,
+#      because a workspace Contributor can read lakehouse and warehouse data);
+#   5. get release.tar (dev and qa: this run's artifact; uat and prod: the release store, by digest);
+#   6. check its digest and attestation (signer = the platform's release.yml at an allowed commit, from main at the
+#      merge commit, GitHub-hosted runner); the manifest must say template T5, variant fabric;
+#   7. check out the platform's T5 helpers at the pinned commit (never the solution repository);
+#   8. sign in to Azure (inline OIDC, this environment's deploy identity; no secret anywhere). The identity is
+#      Contributor on THIS environment's Fabric workspace only;
+#   9. the capacity must be running, when the settings name it (dev and qa may resume a capacity the schedule paused);
+#      then fabric-deploy.sh: drift check, item definitions in dependency order (no Fabric-to-GitHub link, no
+#      deployment pipeline), read-back record, synthetic load and data tests (only where the data is synthetic);
+#  10. sign out.
+#
+# The deploy job never checks out the solution repository, restores caches or runs the solution's build tools
+# (S12-4c). Every input reaches a shell only through env and is checked first. Nothing here is secret.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev, qa, uat or prod
+        type: string
+        required: true
+      release-run-id:
+        description: The workflow run that built release.tar (the release run)
+        type: string
+        required: true
+      artifact-digest:
+        description: sha256:<64 hex> of release.tar, as the release run (dev, qa) or the engine (uat, prod) recorded it
+        type: string
+        required: true
+      platform-repository:
+        description: owner/name of the platform workflow repository (checked against this job's own OIDC token)
+        type: string
+        required: true
+      platform-sha:
+        description: The full commit SHA of the platform repository this workflow is called at (checked the same way)
+        type: string
+        required: true
+      release-id:
+        description: The engine's release ID (uat, prod)
+        type: string
+        default: ""
+      dispatch-id:
+        description: The engine's dispatch ID for this promotion (uat, prod)
+        type: string
+        default: ""
+      rollback:
+        description: Roll back to this release (uat, prod; the engine allows only the previous release, N-1)
+        type: boolean
+        default: false
+
+permissions: {}
+
+# FIXED BY THE PLATFORM (Omar P2A-1). The gate, release store and verifier addresses and audiences are part of
+# this file, never inputs or repository variables: a solution repository cannot change them, and changing them
+# here changes this file's commit, which the Azure federated subject and the gate's allow-list both name
+# (job_workflow_ref = deploy.yml@<commit>). The __...__ values are filled in when this file is published to the
+# platform repository; left unfilled, every deploy stops at "Check inputs" (every environment asks the gate for its
+# deploy values). None is secret.
+env:
+  RELEASE_GATE_URL: https://ca-vqbench-engine.agreeablehill-d77b7657.westus3.azurecontainerapps.io/release/gate
+  RELEASE_GATE_AUDIENCE: api://vq-release-gate
+  RELEASE_STORE_URL: https://ca-vqbench-engine.agreeablehill-d77b7657.westus3.azurecontainerapps.io/release/artifact
+  RELEASE_STORE_AUDIENCE: api://vq-release-store
+  # S12-13: empty until the independent verifier exists. Set REQUIRED to "true" before production holds real data
+  # (P4); production then fails closed without a verifier go (P2A-10).
+  RELEASE_VERIFIER_URL: ""
+  RELEASE_VERIFIER_AUDIENCE: ""
+  RELEASE_VERIFIER_REQUIRED: "false"
+  # Earlier platform commits whose release.yml may have signed a release still being promoted or rolled back (N-1
+  # across a platform update), space-separated full SHAs. This file's own commit is always allowed (P2A-3).
+  RELEASE_SIGNER_PREVIOUS_SHAS: ""
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+      attestations: read
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+      ARTIFACT_DIGEST: ${{ inputs.artifact-digest }}
+      PLATFORM_REPOSITORY: ${{ inputs.platform-repository }}
+      PLATFORM_SHA: ${{ inputs.platform-sha }}
+      RELEASE_ID: ${{ inputs.release-id }}
+      DISPATCH_ID: ${{ inputs.dispatch-id }}
+      ROLLBACK: ${{ inputs.rollback }}
+      # Omar ruling 4a and D-4 (as T8): NO GitHub variable. The deploy client ID and this environment's settings
+      # (AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, FABRIC_WORKSPACE_ID and the optional T5_CAPACITY_ID) come from the
+      # engine's record of this project: the step "Deploy values from the engine" asks the release gate with this job's
+      # OIDC token, checks each value and writes it to the job's environment (GITHUB_ENV). Nothing here is secret.
+    steps:
+      - name: Check inputs (main only; who may start which environment; the platform's fixed endpoints)
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "deploys run from main only"; exit 1; }
+          [[ "$ENV_NAME" =~ ^(dev|qa|uat|prod)$ ]] || { echo "environment must be dev, qa, uat or prod"; exit 1; }
+          [[ "$RELEASE_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "release-run-id must be a run number"; exit 1; }
+          [[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "artifact-digest must be sha256:<64 hex>"; exit 1; }
+          [[ "$PLATFORM_REPOSITORY" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "platform-repository must be owner/name"; exit 1; }
+          [[ "$PLATFORM_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "platform-sha must be a full commit SHA"; exit 1; }
+          [[ "$ROLLBACK" == "true" || "$ROLLBACK" == "false" ]] || { echo "rollback must be true or false"; exit 1; }
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]{1,6}$ ]] || { echo "no run attempt"; exit 1; }
+          [[ "$RELEASE_VERIFIER_REQUIRED" == "true" || "$RELEASE_VERIFIER_REQUIRED" == "false" ]] || { echo "RELEASE_VERIFIER_REQUIRED must be true or false"; exit 1; }
+          for s in $RELEASE_SIGNER_PREVIOUS_SHAS; do [[ "$s" =~ ^[0-9a-f]{40}$ ]] || { echo "RELEASE_SIGNER_PREVIOUS_SHAS must list full commit SHAs"; exit 1; }; done
+          for a in "$RELEASE_GATE_AUDIENCE" "$RELEASE_STORE_AUDIENCE" "$RELEASE_VERIFIER_AUDIENCE"; do
+            [[ "${a,,}" != *azureadtokenexchange* ]] || { echo "an Azure token-exchange audience is never a gate, store or verifier audience"; exit 1; }
+          done
+          # D-4: this environment's settings are checked when the engine supplies them ("Deploy values from the engine").
+          https='^https://[A-Za-z0-9.-]+(:[0-9]{2,5})?/[A-Za-z0-9/._-]*$'
+          audience='^[A-Za-z0-9:/._-]{3,200}$'
+          # Every environment asks the gate for its deploy values (ruling 4a), so the gate's address is needed everywhere.
+          [[ "$RELEASE_GATE_URL" =~ $https && "$RELEASE_GATE_AUDIENCE" =~ $audience ]] || { echo "the platform's gate address and audience are not set"; exit 1; }
+          case "$ENV_NAME" in
+            dev|qa)
+              [[ "$GITHUB_EVENT_NAME" == "push" ]] || { echo "dev and qa deploy only after a push to main"; exit 1; }
+              [[ "$ROLLBACK" == "false" ]] || { echo "dev and qa roll forward; rollback is for uat and prod"; exit 1; }
+              [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "no commit"; exit 1; }
+              { echo "MERGE_COMMIT=$GITHUB_SHA"; echo "SIGNER_SHA=$PLATFORM_SHA"; } >> "$GITHUB_ENV"
+              ;;
+            uat|prod)
+              [[ "$GITHUB_EVENT_NAME" == "repository_dispatch" ]] || { echo "uat and prod deploy only on the engine's promotion"; exit 1; }
+              uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              [[ "$RELEASE_ID" =~ $uuid && "$DISPATCH_ID" =~ $uuid ]] || { echo "release-id and dispatch-id must be the engine's IDs"; exit 1; }
+              [[ "$RELEASE_GATE_URL" =~ $https && "$RELEASE_STORE_URL" =~ $https ]] || { echo "the platform's gate and release store addresses are not set"; exit 1; }
+              [[ "$RELEASE_GATE_AUDIENCE" =~ $audience && "$RELEASE_STORE_AUDIENCE" =~ $audience ]] || { echo "the platform's gate and release store audiences are not set"; exit 1; }
+              [[ "$RELEASE_GATE_AUDIENCE" != "$RELEASE_STORE_AUDIENCE" ]] || { echo "the gate and the release store need different audiences"; exit 1; }
+              ;;
+          esac
+          if [[ -n "$RELEASE_VERIFIER_URL" ]]; then
+            [[ "$RELEASE_VERIFIER_URL" =~ $https ]] || { echo "the verifier address is not https"; exit 1; }
+            [[ "$RELEASE_VERIFIER_AUDIENCE" =~ $audience ]] || { echo "the verifier needs its own audience"; exit 1; }
+            [[ "$RELEASE_VERIFIER_AUDIENCE" != "$RELEASE_GATE_AUDIENCE" && "$RELEASE_VERIFIER_AUDIENCE" != "$RELEASE_STORE_AUDIENCE" ]] || { echo "the verifier needs its own audience"; exit 1; }
+          fi
+          echo "Deploying T5 release $ARTIFACT_DIGEST to $ENV_NAME (run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check this job runs the platform deploy workflow at the pinned commit
+        run: |
+          set -euo pipefail
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=platform-self-check" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token"; exit 1; }
+          echo "::add-mask::$token"
+          payload="$(cut -d. -f2 <<<"$token" | tr '_-' '/+')"
+          while (( ${#payload} % 4 )); do payload+="="; done
+          claims="$(base64 -d <<<"$payload")"
+          ref="$(jq -r '.job_workflow_ref // ""' <<<"$claims")"; sha="$(jq -r '.job_workflow_sha // ""' <<<"$claims")"
+          [[ "$ref" == "$PLATFORM_REPOSITORY/.github/workflows/deploy.yml@$PLATFORM_SHA" && "$sha" == "$PLATFORM_SHA" ]] || { echo "this job does not run $PLATFORM_REPOSITORY deploy.yml at $PLATFORM_SHA (it runs $ref)"; exit 1; }
+
+      # Omar ruling 4a and D-4 (as T8): the client ID and this environment's settings come from the engine's record of
+      # this project, for exactly this environment, asked with this job's own OIDC token (the gate's audience, never an
+      # Azure token-exchange one). No GitHub variable holds them, so no platform identity needs Variables or
+      # Environments write. Every setting is checked here (one line, its own rule, the same rules as deploySettings in
+      # templates/catalogue/t5.template.json) before it is written to GITHUB_ENV, and only these fixed names are
+      # written. T5 has no approval key.
+      - name: Deploy values from the engine (client ID and settings, before any Azure sign-in)
+        run: |
+          set -euo pipefail
+          [[ "${RELEASE_GATE_AUDIENCE,,}" != *azureadtokenexchange* ]] || { echo "refused: Azure token-exchange audience"; exit 1; }
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE_GATE_AUDIENCE" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token for the gate"; exit 1; }
+          echo "::add-mask::$token"
+          body="$(jq -n --arg environment "$ENV_NAME" '{request: "deploy-values", environment: $environment}')"
+          code="$(curl -sS --max-time 30 -o values.json -w '%{http_code}' -X POST "$RELEASE_GATE_URL" -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data "$body" || echo 000)"
+          decision="$(jq -r '.decision // "none"' values.json 2>/dev/null || echo none)"
+          reason="$(jq -r '.reason // "no answer"' values.json 2>/dev/null || echo "no answer")"
+          clientId="$(jq -r '.azureClientId // ""' values.json 2>/dev/null || true)"
+          names="AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID FABRIC_WORKSPACE_ID T5_CAPACITY_ID"
+          declare -A v
+          for n in $names; do v[$n]="$(jq -r --arg n "$n" '.settings[$n] // "" | strings' values.json 2>/dev/null || true)"; done
+          canon="$(jq -cS '.settings' values.json 2>/dev/null || true)"
+          rm -f values.json
+          [[ "$code" == "200" && "$decision" == "go" ]] || { echo "Deploy values: refused ($code): $reason" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [[ "$clientId" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "Deploy values: the client ID is not a GUID: refused"; exit 1; }
+          # Each setting, one line, its own rule (deploySettings in t5.template.json); empty only where marked optional.
+          bad() { echo "Deploy values: $1 is not valid: refused" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          capacity='^/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.Fabric/capacities/[a-z][a-z0-9]{2,62}$'
+          for n in $names; do [[ ${#v[$n]} -le 2000 && "${v[$n]}" != *[[:cntrl:]]* ]] || bad "$n"; done
+          for n in AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID FABRIC_WORKSPACE_ID; do [[ "${v[$n]}" =~ $guid ]] || bad "$n"; done
+          [[ -z "${v[T5_CAPACITY_ID]}" || "${v[T5_CAPACITY_ID]}" =~ $capacity ]] || bad T5_CAPACITY_ID
+          for n in $names; do printf '%s=%s\n' "$n" "${v[$n]}" >> "$GITHUB_ENV"; done
+          echo "AZURE_CLIENT_ID=$clientId" >> "$GITHUB_ENV"
+          # MF-D4a (Omar, as T8): a record of what this deploy applied, kept in GitHub and independent of the engine. The
+          # sha256 is over the canonical settings (jq -cS '.settings', without the trailing newline), the form the engine
+          # stores. Every value passed the checks above (one line, no control characters), and each line inside the
+          # fence starts with a fixed name, so no value can close the fence or add markdown.
+          settingsSha="$(printf '%s' "$canon" | sha256sum | cut -d' ' -f1)"
+          [[ "$settingsSha" =~ ^[0-9a-f]{64}$ ]] || { echo "Deploy values: no settings hash: refused"; exit 1; }
+          {
+            printf '%s\n' "Deploy values for $ENV_NAME: from the engine's record" "" "Settings sha256: $settingsSha" "" '```text'
+            for n in $names; do printf '%s=%s\n' "$n" "${v[$n]}"; done
+            printf '%s\n' '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Deploy values for $ENV_NAME: from the engine's record (settings sha256 $settingsSha)"
+
+      # S12-1, D7: the engine answers go only with approved cards bound to THIS run attempt, environment and digest,
+      # from named approvers who are not the requester (prod: two different people); one go per promotion. Fails
+      # closed: no answer, any other answer or any error stops the job here, before the Azure sign-in further down.
+      - name: Engine release gate (uat and prod, before any Azure sign-in)
+        if: inputs.environment == 'uat' || inputs.environment == 'prod'
+        run: |
+          set -euo pipefail
+          [[ "${RELEASE_GATE_AUDIENCE,,}" != *azureadtokenexchange* ]] || { echo "refused: Azure token-exchange audience"; exit 1; }
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE_GATE_AUDIENCE" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token for the gate"; exit 1; }
+          echo "::add-mask::$token"
+          body="$(jq -n --arg releaseId "$RELEASE_ID" --arg dispatchId "$DISPATCH_ID" --arg environment "$ENV_NAME" \
+            --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" --arg artifactDigest "$ARTIFACT_DIGEST" \
+            --argjson rollback "$ROLLBACK" \
+            '{releaseId: $releaseId, dispatchId: $dispatchId, environment: $environment, runId: $runId, runAttempt: $runAttempt, artifactDigest: $artifactDigest, rollback: $rollback}')"
+          code="$(curl -sS --max-time 30 -o gate.json -w '%{http_code}' -X POST "$RELEASE_GATE_URL" \
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data "$body" || echo 000)"
+          decision="$(jq -r '.decision // "none"' gate.json 2>/dev/null || echo none)"
+          reason="$(jq -r '.reason // "no answer"' gate.json 2>/dev/null || echo "no answer")"
+          merge="$(jq -r '.mergeCommit // ""' gate.json 2>/dev/null || true)"
+          signer="$(jq -r '.signerSha // ""' gate.json 2>/dev/null || true)"
+          rm -f gate.json
+          if [[ "$code" != "200" || "$decision" != "go" ]]; then
+            echo "Release gate: NO-GO ($code): $reason" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          [[ "$merge" =~ ^[0-9a-f]{40}$ && "$signer" =~ ^[0-9a-f]{40}$ ]] || { echo "Release gate: the go names no merge commit or signer: refused"; exit 1; }
+          { echo "MERGE_COMMIT=$merge"; echo "SIGNER_SHA=$signer"; } >> "$GITHUB_ENV"
+          echo "Release gate: GO for $ENV_NAME, digest $ARTIFACT_DIGEST, commit $merge" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Independent production verifier (prod; mandatory once required)
+        if: inputs.environment == 'prod'
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_VERIFIER_URL" ]]; then
+            if [[ "$RELEASE_VERIFIER_REQUIRED" == "true" ]]; then echo "Verifier: NO-GO (production requires the independent verifier and none is configured)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+            echo "Verifier: not configured. Production rests on the engine gate alone: allowed only on synthetic data, before P4" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "${RELEASE_VERIFIER_AUDIENCE,,}" != *azureadtokenexchange* ]] || { echo "refused: Azure token-exchange audience"; exit 1; }
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE_VERIFIER_AUDIENCE" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token for the verifier"; exit 1; }
+          echo "::add-mask::$token"
+          body="$(jq -n --arg releaseId "$RELEASE_ID" --arg environment "$ENV_NAME" --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" --arg artifactDigest "$ARTIFACT_DIGEST" \
+            '{releaseId: $releaseId, environment: $environment, runId: $runId, runAttempt: $runAttempt, artifactDigest: $artifactDigest}')"
+          code="$(curl -sS --max-time 30 -o verifier.json -w '%{http_code}' -X POST "$RELEASE_VERIFIER_URL" \
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data "$body" || echo 000)"
+          decision="$(jq -r '.decision // "none"' verifier.json 2>/dev/null || echo none)"
+          rm -f verifier.json
+          [[ "$code" == "200" && "$decision" == "go" ]] || { echo "Verifier: NO-GO ($code)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          echo "Verifier: GO" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Download release.tar from this release run (dev and qa)
+        if: inputs.environment == 'dev' || inputs.environment == 'qa'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Fetch release.tar from the platform release store by digest (uat and prod)
+        if: inputs.environment == 'uat' || inputs.environment == 'prod'
+        run: |
+          set -euo pipefail
+          [[ "${RELEASE_STORE_AUDIENCE,,}" != *azureadtokenexchange* ]] || { echo "refused: Azure token-exchange audience"; exit 1; }
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE_STORE_AUDIENCE" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token for the release store"; exit 1; }
+          echo "::add-mask::$token"
+          mkdir -p release
+          code="$(curl -sS --max-time 300 -o release/release.tar -w '%{http_code}' -H "Authorization: Bearer $token" \
+            "$RELEASE_STORE_URL/${ARTIFACT_DIGEST#sha256:}" || echo 000)"
+          [[ "$code" == "200" ]] || { echo "the release store answered $code for $ARTIFACT_DIGEST"; exit 1; }
+
+      - name: Verify the digest, the signer, the source and the attestation (signer = the platform release workflow)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum release/release.tar | cut -d' ' -f1)"
+          [[ "$digest" == "$ARTIFACT_DIGEST" ]] || { echo "digest mismatch: expected $ARTIFACT_DIGEST, got $digest"; exit 1; }
+          merge="${MERGE_COMMIT:-}"; signer="${SIGNER_SHA:-}"
+          [[ "$merge" =~ ^[0-9a-f]{40}$ ]] || { echo "no merge commit to verify against"; exit 1; }
+          allowed=" $PLATFORM_SHA $RELEASE_SIGNER_PREVIOUS_SHAS "
+          [[ "$signer" =~ ^[0-9a-f]{40}$ && "$allowed" == *" $signer "* ]] || { echo "release.yml at $signer is not an allowed signer"; exit 1; }
+          gh attestation verify release/release.tar \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$PLATFORM_REPOSITORY/.github/workflows/release.yml" \
+            --signer-digest "$signer" \
+            --source-ref refs/heads/main \
+            --source-digest "$merge" \
+            --deny-self-hosted-runners
+          gh attestation verify release/release.tar \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$PLATFORM_REPOSITORY/.github/workflows/release.yml" \
+            --signer-digest "$signer" \
+            --source-ref refs/heads/main \
+            --source-digest "$merge" \
+            --predicate-type https://spdx.dev/Document/v2.3 \
+            --deny-self-hosted-runners > /dev/null
+          # P2A-12 / P2B-8 (fix round 1): before extracting, every member is a regular file or folder and no name appears
+          # twice (also not as ./name). The engine refuses the same, so the engine and this job read the same content.
+          bad="$(tar -tvf release/release.tar | cut -c1 | grep -v '^[-d]$' || true)"
+          [[ -z "$bad" ]] || { echo "release.tar holds a member that is not a regular file or folder"; exit 1; }
+          dups="$(tar -tf release/release.tar | sed -e 's#^\(\./\)*##' -e 's#/*$##' | grep -v '^$' | sort | uniq -d || true)"
+          [[ -z "$dups" ]] || { echo "release.tar holds two members with the same name"; exit 1; }
+          mkdir -p unpacked && tar -xf release/release.tar -C unpacked --no-same-owner --no-same-permissions
+          (cd unpacked && for f in items.zip sbom.spdx.json; do
+            want="$(jq -r --arg f "$f" '.files[$f]' manifest.json)"; got="$(sha256sum "$f" | cut -d' ' -f1)"
+            [[ "$want" == "$got" ]] || { echo "$f does not match the manifest"; exit 1; }
+          done)
+          commit="$(jq -r '.commit // ""' unpacked/manifest.json)"
+          [[ "$commit" == "$merge" ]] || { echo "the manifest's commit $commit is not the release's merge commit $merge"; exit 1; }
+          # T5 is Fabric only: the manifest must name template T5 and variant fabric.
+          template="$(jq -r '.template // ""' unpacked/manifest.json)"; variant="$(jq -r '.variant // ""' unpacked/manifest.json)"
+          [[ "$template" == "T5" && "$variant" == "fabric" ]] || { echo "the release is for template '$template', variant '$variant'; this workflow deploys T5 fabric only"; exit 1; }
+          echo "Attestation verified for $digest (commit $merge, signed by release.yml at $signer)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out the platform's T5 helpers (never the solution repository)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ inputs.platform-repository }}
+          ref: ${{ inputs.platform-sha }}
+          path: platform
+          persist-credentials: false
+          sparse-checkout: solution/t5
+
+      - name: Unpack the release's items (definitions, tests, data configuration)
+        run: |
+          set -euo pipefail
+          # Same rule as release.tar: regular files and folders only, no name twice, nothing outside items/.
+          bad="$(unzip -Z1 unpacked/items.zip | grep -E '(^/|(^|/)\.\.(/|$))' || true)"
+          [[ -z "$bad" ]] || { echo "items.zip holds a path outside its folder"; exit 1; }
+          mkdir -p items && unzip -q unpacked/items.zip -d items
+          [[ -z "$(find items -type l)" ]] || { echo "items.zip holds a link"; exit 1; }
+          [[ -f items/data-platform.json ]] || { echo "items.zip has no data-platform.json"; exit 1; }
+
+      # Actions-policy replacement for azure/login (Omar, "Actions-policy replacements", Step A): inline OIDC sign-in with
+      # the Azure CLI already on the runner. Same federated credential, subject and audience; no third-party code.
+      - name: Sign in to Azure (OIDC, this environment's deploy identity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/az-oidc-login.sh" <<'LOGIN'
+          az_oidc_login() {
+            set +x
+            local guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' t tenant sub user kind
+            [[ "${AZURE_CLIENT_ID:-}" =~ $guid && "${AZURE_TENANT_ID:-}" =~ $guid && "${AZURE_SUBSCRIPTION_ID:-}" =~ $guid ]] || { echo "sign-in: the client, tenant or subscription is not a GUID"; return 1; }
+            [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || { echo "sign-in: this job has no id-token: write"; return 1; }
+            t="$(curl -sSf --proto '=https' --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api%3A%2F%2FAzureADTokenExchange" | jq -r '.value')"
+            [[ -n "$t" && "$t" != "null" ]] || { echo "sign-in: no OIDC token"; return 1; }
+            echo "::add-mask::$t"
+            az login --service-principal -u "$AZURE_CLIENT_ID" --tenant "$AZURE_TENANT_ID" --federated-token "$t" --allow-no-subscriptions -o none
+            t=""; unset t
+            az account set --subscription "$AZURE_SUBSCRIPTION_ID" -o none
+            read -r tenant sub user kind < <(az account show --query "[tenantId, id, user.name, user.type]" -o tsv | tr '\n' ' '; echo)
+            [[ "$tenant" == "$AZURE_TENANT_ID" && "$sub" == "$AZURE_SUBSCRIPTION_ID" && "$user" == "$AZURE_CLIENT_ID" && "$kind" == "servicePrincipal" ]] || { echo "sign-in: signed in as something other than this environment's deploy identity"; return 1; }
+            echo "Signed in: tenant $tenant, subscription $sub, client $user"
+          }
+          LOGIN
+          source "$RUNNER_TEMP/az-oidc-login.sh"
+          az_oidc_login
+
+      # Fabric bills a running capacity only. The schedule pauses dev, qa and uat capacities out of hours; an approved
+      # merge in the evening resumes the dev and qa capacity (the deploy role allows resume there only), and the
+      # schedule pauses it again. uat and prod never resume from here: a paused one is the owner's call. Optional: with
+      # no T5_CAPACITY_ID in the engine's settings (for example a workspace on a trial capacity) the step is skipped and
+      # the deploy fails later if the capacity is not running.
+      - name: Fabric capacity is running (when the settings name it)
+        if: env.T5_CAPACITY_ID != ''
+        run: |
+          set -euo pipefail
+          az account show --query "{subscription: id, tenant: tenantId}" -o tsv
+          [[ "$T5_CAPACITY_ID" =~ ^/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.Fabric/capacities/[a-z][a-z0-9]{2,62}$ ]] || { echo "T5_CAPACITY_ID is not a Fabric capacity resource ID"; exit 1; }
+          state="$(az resource show --ids "$T5_CAPACITY_ID" --api-version 2023-11-01 --query properties.state -o tsv)"
+          if [[ "$state" == "Paused" && ( "$ENV_NAME" == "dev" || "$ENV_NAME" == "qa" ) ]]; then
+            az resource invoke-action --ids "$T5_CAPACITY_ID" --action resume --api-version 2023-11-01 -o none
+            for _ in $(seq 1 40); do
+              sleep 15
+              state="$(az resource show --ids "$T5_CAPACITY_ID" --api-version 2023-11-01 --query properties.state -o tsv)"
+              [[ "$state" == "Active" ]] && break
+            done
+            echo "Capacity resumed for this deploy; the schedule pauses it again" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          [[ "$state" == "Active" ]] || { echo "the capacity is $state; uat and prod capacities are resumed by their owner"; exit 1; }
+
+      - name: Deploy the Fabric items, check drift, load synthetic data and run the data tests
+        run: bash platform/solution/t5/deploy/fabric-deploy.sh items
+
+      - name: Sign out of Azure
+        if: always()
+        run: az logout || true; az account clear || true

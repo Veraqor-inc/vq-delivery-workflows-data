@@ -1,0 +1,77 @@
+# The DATA family's reusable build-and-test workflow (the pull-request check) for T5 "Data platform (Fabric)" (M13 3.6;
+# M12 5A.4 "Tests"; same rules as the web family's templates/ci/build-and-test.yml). LOCAL TEMPLATE: published as
+# .github/workflows/build-and-test.yml in the data family's platform repository only after review. Every T5 solution
+# repository calls it by FULL COMMIT SHA on each pull request (its caller files are added to template-t5 once the
+# data family's platform repository is pinned).
+#
+# What it holds to:
+#  - no identity: permissions {} for the workflow, contents: read for the job, no id-token, no secrets, no
+#    environment. It reads AI-written definitions and notebooks, so it gets nothing worth stealing;
+#  - every action pinned by full commit SHA;
+#  - the structure checks (check-structure.sh, from the platform at the caller's pinned commit): definitions parse,
+#    placeholders resolve, warehouses hold only their .sqlproj and .sql objects, notebooks keep the notebook rules and
+#    compile, no stored outputs, no .pbix, nothing looks like a secret;
+#  - the report uploaded as the artifact "test-report" (JUnit XML), which the engine reads to count passed and failed;
+#  - 15 minutes at most.
+# The data itself is tested after the merge, in the dev workspace, by the deploy job (data-tests): Fabric notebooks and
+# pipelines only run inside Fabric (M12 5A.4 gap, accepted).
+name: build-and-test
+
+on:
+  workflow_call:
+    inputs:
+      platform-repository:
+        description: owner/name of the data family's platform workflow repository
+        type: string
+        required: true
+      platform-sha:
+        description: The full commit SHA this workflow is called at
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PLATFORM_REPOSITORY: ${{ inputs.platform-repository }}
+      PLATFORM_SHA: ${{ inputs.platform-sha }}
+      TEST_RESULTS: ${{ github.workspace }}/test-results
+    steps:
+      - name: Check the platform inputs
+        run: |
+          set -euo pipefail
+          [[ "$PLATFORM_REPOSITORY" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "platform-repository must be owner/name"; exit 1; }
+          [[ "$PLATFORM_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "platform-sha must be a full commit SHA"; exit 1; }
+          mkdir -p "$TEST_RESULTS"
+
+      - name: Check out the pull request
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          path: solution
+
+      - name: Check out the platform's T5 checks (at the pinned commit)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ inputs.platform-repository }}
+          ref: ${{ inputs.platform-sha }}
+          path: platform
+          persist-credentials: false
+          sparse-checkout: solution/t5
+
+      - name: Structure checks
+        run: JUNIT_OUT="$TEST_RESULTS/t5-structure-junit.xml" bash platform/solution/t5/ci/check-structure.sh solution
+
+      - name: Upload the test report
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: test-report
+          path: test-results
+          retention-days: 30
+          if-no-files-found: error

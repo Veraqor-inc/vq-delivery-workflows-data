@@ -1,0 +1,184 @@
+# The DATA family's reusable RELEASE workflow for T5 "Data platform (Fabric)" (M13 3.6; M12 5A.4 "Build once,
+# restored", S12-3, S12-4, S12-25). LOCAL TEMPLATE: published as .github/workflows/release.yml in the data family's
+# platform repository (RELEASE_PLATFORM_REPOSITORY_DATA) only after review. Every T5 solution repository calls it by
+# FULL COMMIT SHA on each push to main (its caller files are added to template-t5 once the platform repository is
+# pinned).
+#
+# Build ONCE, deploy many: the artifact is the solution's Fabric ITEM DEFINITIONS exported from the approved merge
+# commit, never what a workspace currently holds. Every environment's deploy job
+# pushes this same attested artifact under its own identity (no Fabric-to-GitHub link, no deployment pipeline).
+#
+# Two jobs, so that no job that reads the solution's content ever holds an identity (same split as the web family):
+#  - build:  checks out the merge commit, runs the structural checks (the same as the pull-request check), packs
+#            items.zip (data-platform.json and fabric/), makes an SBOM (Syft, pinned) and packs release.tar.
+#            Permissions contents: read only: no id-token, no secrets, no environment, no Azure.
+#  - attest: never checks out the solution. It checks the digest and signs provenance and the SBOM (unchanged from the
+#            web family's release.yml).
+#
+# release.tar holds: items.zip, sbom.spdx.json and manifest.json (commit, repository, run, template T5, variant
+# fabric, file digests). The deploy job refuses a release whose variant is not fabric.
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      platform-repository:
+        description: owner/name of the data family's platform workflow repository (the caller passes the same commit it calls this workflow at)
+        type: string
+        required: true
+      platform-sha:
+        description: The full commit SHA this workflow is called at (only the structure checks are read from it; the signer is this workflow, attested below)
+        type: string
+        required: true
+    outputs:
+      digest:
+        description: sha256 digest of release.tar (sha256:<64 hex>)
+        value: ${{ jobs.attest.outputs.digest }}
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    env:
+      OUT: ${{ github.workspace }}/release-out
+      PLATFORM_REPOSITORY: ${{ inputs.platform-repository }}
+      PLATFORM_SHA: ${{ inputs.platform-sha }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          path: solution
+
+      - name: Check the platform inputs
+        run: |
+          set -euo pipefail
+          [[ "$PLATFORM_REPOSITORY" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "platform-repository must be owner/name"; exit 1; }
+          [[ "$PLATFORM_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "platform-sha must be a full commit SHA"; exit 1; }
+
+      - name: Check out the platform's T5 checks (at the pinned commit)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ inputs.platform-repository }}
+          ref: ${{ inputs.platform-sha }}
+          path: platform
+          persist-credentials: false
+          sparse-checkout: solution/t5
+
+      - name: Check inputs and the solution's structure (the same checks as the pull-request check)
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "a release is built from main only"; exit 1; }
+          bash platform/solution/t5/ci/check-structure.sh solution
+
+      - name: Pack items.zip
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          variant="$(jq -r '.variant' solution/data-platform.json)"
+          [[ "$variant" == "fabric" ]] || { echo "T5 releases the fabric variant only"; exit 1; }
+          echo "VARIANT=$variant" >> "$GITHUB_ENV"
+          folders=(data-platform.json fabric)
+          # Fixed order and times, so the same commit packs the same bytes.
+          (cd solution && find "${folders[@]}" -type f -print | LC_ALL=C sort | TZ=UTC zip -q -X -D -@ "$OUT/items.zip")
+          unzip -Z1 "$OUT/items.zip" | head -200
+
+      # Actions-policy replacement for anchore/sbom-action (Omar, "Actions-policy replacements", Step B): Syft's release
+      # binary, pinned by version and by the SHA-256 recorded in the review file. Runs only in a job with no identity. T5
+      # scans the solution checkout (solution/), not the platform checkout next to it.
+      # Pin (Omar, "Pins and follow-ups read back", security-review-m13-t7-design.md; same pin in T1, T5, T7, T8): Syft 1.57.1,
+      # linux_amd64 tarball SHA-256 from syft_1.57.1_checksums.txt after cosign verify-blob "Verified OK" (cosign identity:
+      # anchore/syft release workflow on refs/heads/main, GitHub issuer); tag v1.57.1 -> commit
+      # a0c0d3890a9d79421c403e8fcadec50a2e55bf21 equals the certificate's workflow commit. A new pin repeats all four checks.
+      - name: Make the SBOM (SPDX)
+        shell: bash
+        env:
+          SYFT_VERSION: "1.57.1"
+          SYFT_SHA256: "bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c"
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          [[ "$SYFT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$SYFT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "the Syft pin is not filled in: refused"; exit 1; }
+          [[ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || { echo "the SBOM step must not run in a job that can mint an OIDC token"; exit 1; }
+          tool="$RUNNER_TEMP/syft-bin"; rm -rf "$tool"; mkdir -p "$tool"
+          curl -sSfL --proto '=https' --max-time 120 -o "$tool/syft.tar.gz" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "$SYFT_SHA256  $tool/syft.tar.gz" | sha256sum -c --strict --quiet -
+          tar -xzf "$tool/syft.tar.gz" -C "$tool" --no-same-owner --no-same-permissions syft
+          [[ -f "$tool/syft" && ! -L "$tool/syft" ]] || { echo "the Syft archive holds no syft binary"; exit 1; }
+          chmod 0755 "$tool/syft"
+          mkdir -p release-out
+          "$tool/syft" scan dir:solution --source-name "$GITHUB_REPOSITORY" --source-version "$GITHUB_SHA" -o "spdx-json=release-out/sbom.spdx.json" -q
+          jq -e '.spdxVersion == "SPDX-2.3"' release-out/sbom.spdx.json > /dev/null || { echo "the SBOM is not SPDX 2.3 JSON"; exit 1; }
+          rm -rf "$tool"
+
+      - name: Pack release.tar and record its digest
+        id: pack
+        run: |
+          set -euo pipefail
+          cd "$OUT"
+          for f in items.zip sbom.spdx.json; do [[ -f "$f" && ! -L "$f" && -s "$f" ]] || { echo "$f is missing or not a regular file"; exit 1; }; done
+          jq -n --arg commit "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" --arg variant "$VARIANT" \
+            --arg items "$(sha256sum items.zip | cut -d' ' -f1)" --arg sbom "$(sha256sum sbom.spdx.json | cut -d' ' -f1)" \
+            '{commit: $commit, repository: $repo, run: $run, template: "T5", variant: $variant, files: {"items.zip": $items, "sbom.spdx.json": $sbom}}' > manifest.json
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -cf "$GITHUB_WORKSPACE/release.tar" items.zip sbom.spdx.json manifest.json
+          digest="sha256:$(sha256sum "$GITHUB_WORKSPACE/release.tar" | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Release digest: $digest (commit $GITHUB_SHA, variant $VARIANT)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release.tar
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release
+          path: release.tar
+          # Short-lived on purpose: dev and qa use it in this run; the engine copies it to the release store (P2A-8).
+          retention-days: 30
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+    env:
+      BUILT_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: "Download release.tar (no checkout: no solution code runs here)"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+
+      - name: Check the digest matches the build
+        id: check
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum release.tar | cut -d' ' -f1)"
+          [[ "$digest" == "$BUILT_DIGEST" ]] || { echo "digest mismatch: built $BUILT_DIGEST, downloaded $digest"; exit 1; }
+          # P2A-12 / P2B-8 (fix round 1): before anything is extracted, every member is a regular file or folder, and no
+          # name appears twice (also not as ./name): the same rules the engine applies when it records the release.
+          bad="$(tar -tvf release.tar | cut -c1 | grep -v '^[-d]$' || true)"
+          [[ -z "$bad" ]] || { echo "release.tar holds a member that is not a regular file or folder"; exit 1; }
+          dups="$(tar -tf release.tar | sed -e 's#^\(\./\)*##' -e 's#/*$##' | grep -v '^$' | sort | uniq -d || true)"
+          [[ -z "$dups" ]] || { echo "release.tar holds two members with the same name"; exit 1; }
+          tar -xf release.tar --no-same-owner --no-same-permissions sbom.spdx.json
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release.tar
+
+      - name: Attest the SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: release.tar
+          sbom-path: sbom.spdx.json
